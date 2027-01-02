@@ -7,6 +7,7 @@ depends: []
 === END MANIFEST === */
 // clang-format on
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -18,6 +19,7 @@ depends: []
 #include "crc.hpp"
 #include "database.hpp"
 #include "float_encoder.hpp"
+#include "latest_snapshot.hpp"
 #include "logger.hpp"
 #include "make_sync.hpp"
 #include "message.hpp"
@@ -57,9 +59,10 @@ class CanfdIMU
   };
 
   /**
-   * @brief 构造 CanfdIMU：注册 RamFS 命令，创建 UART 与 CAN 发送线程。
-   *        Construct CanfdIMU: register the RamFS command and create the UART and CAN
-   *        sending threads.
+   * @brief 构造 CanfdIMU：初始化配置快照、注册 Topic 回调与 RamFS 命令，创建 UART 与 CAN
+   *        发送线程。
+   *        Construct CanfdIMU: sanitize the config snapshot, register Topic callbacks
+   *        and the RamFS command, and create the UART and CAN sending threads.
    *
    * @param can_bus 发送 IMU 数据的 FDCAN。
    *                FDCAN that sends the IMU data.
@@ -98,8 +101,14 @@ class CanfdIMU
                               .gyro_enabled = true}),
         cmd_file_(LibXR::RamFS::CreateFile("set_imu", CommandFunc, this)),
         sync_write_(LibXR::MakeSync(uart_->Write,
-                                    std::chrono::milliseconds{kUartWriteTimeoutMs}))
+                                    std::chrono::milliseconds{UART_WRITE_TIMEOUT_MS}))
   {
+    Configuration init_cfg = config_.data_;
+    SanitizeConfig(init_cfg);
+    config_.data_ = init_cfg;
+    runtime_cfg_.store(PackConfig(init_cfg), std::memory_order_relaxed);
+
+    RegisterTopicCallbacks();
     ramfs.Add(cmd_file_);
 
     thread_uart_.Create(this, ThreadUart, "canfd_imu_uart", param.task_stack_depth_uart,
@@ -126,26 +135,27 @@ class CanfdIMU
   {
     if (argc == 1)
     {
-      if (imu->config_.data_.canfd_enabled)
+      const Configuration cfg = imu->GetConfigSnapshot();
+      if (cfg.canfd_enabled)
       {
         LibXR::STDIO::Printf<"canfd mode\r\n">();
       }
-      else if (imu->config_.data_.can_enabled)
+      else if (cfg.can_enabled)
       {
         LibXR::STDIO::Printf<"can mode\r\ndata:">();
-        if (imu->config_.data_.accl_enabled)
+        if (cfg.accl_enabled)
         {
           LibXR::STDIO::Printf<"accl,">();
         }
-        if (imu->config_.data_.gyro_enabled)
+        if (cfg.gyro_enabled)
         {
           LibXR::STDIO::Printf<"gyro,">();
         }
-        if (imu->config_.data_.quat_enabled)
+        if (cfg.quat_enabled)
         {
           LibXR::STDIO::Printf<"quat,">();
         }
-        if (imu->config_.data_.eulr_enabled)
+        if (cfg.eulr_enabled)
         {
           LibXR::STDIO::Printf<"eulr,">();
         }
@@ -156,7 +166,7 @@ class CanfdIMU
         LibXR::STDIO::Printf<"can/canfd output disabled.\r\n">();
       }
 
-      if (imu->config_.data_.uart_enabled)
+      if (cfg.uart_enabled)
       {
         LibXR::STDIO::Printf<"uart output enabled.\r\n">();
       }
@@ -165,10 +175,8 @@ class CanfdIMU
         LibXR::STDIO::Printf<"uart output disabled.\r\n">();
       }
 
-      LibXR::STDIO::Printf<"feedback delay:%u\r\n">(
-          static_cast<unsigned>(imu->config_.data_.fb_cycle));
-      LibXR::STDIO::Printf<"id:%u\r\n\r\nUsage:\r\n">(
-          static_cast<unsigned>(imu->config_.data_.id));
+      LibXR::STDIO::Printf<"feedback delay:%u\r\n">(static_cast<unsigned>(cfg.fb_cycle));
+      LibXR::STDIO::Printf<"id:%u\r\n\r\nUsage:\r\n">(static_cast<unsigned>(cfg.id));
       LibXR::STDIO::Printf<"\tset_delay  [time]  设置发送延时ms\r\n">();
       LibXR::STDIO::Printf<"\tset_can_id [id]    设置can id\r\n">();
       LibXR::STDIO::Printf<
@@ -194,95 +202,49 @@ class CanfdIMU
         delay = 1;
       }
 
-      imu->config_.data_.fb_cycle = delay;
-
+      imu->CommitConfig(
+          [&](Configuration& c)
+          {
+            c.fb_cycle = static_cast<uint32_t>(delay);
+            return true;
+          });
       LibXR::STDIO::Printf<"delay:%d\r\n">(delay);
-
-      imu->config_.Set(imu->config_.data_);
     }
-    else if (argc == 3 && strcmp(argv[1], "enable") == 0)
+    else if (argc == 3 &&
+             (strcmp(argv[1], "enable") == 0 || strcmp(argv[1], "disable") == 0))
     {
-      if (strcmp(argv[2], "accl") == 0)
-      {
-        imu->config_.data_.accl_enabled = true;
-      }
-      else if (strcmp(argv[2], "gyro") == 0)
-      {
-        imu->config_.data_.gyro_enabled = true;
-      }
-      else if (strcmp(argv[2], "quat") == 0)
-      {
-        imu->config_.data_.quat_enabled = true;
-      }
-      else if (strcmp(argv[2], "eulr") == 0)
-      {
-        imu->config_.data_.eulr_enabled = true;
-      }
-      else if (strcmp(argv[2], "canfd") == 0)
-      {
-        imu->config_.data_.canfd_enabled = true;
-        if (!imu->config_.data_.can_enabled)
-        {
-          imu->config_.data_.can_enabled = true;
-        }
-      }
-      else if (strcmp(argv[2], "can") == 0)
-      {
-        imu->config_.data_.can_enabled = true;
-        if (imu->config_.data_.canfd_enabled)
-        {
-          imu->config_.data_.canfd_enabled = false;
-        }
-      }
-      else if (strcmp(argv[2], "uart") == 0)
-      {
-        imu->config_.data_.uart_enabled = true;
-      }
-      else
+      const bool en = (strcmp(argv[1], "enable") == 0);
+      if (!imu->CommitConfig(
+              [&](Configuration& c)
+              {
+                if (strcmp(argv[2], "accl") == 0)
+                  c.accl_enabled = en;
+                else if (strcmp(argv[2], "gyro") == 0)
+                  c.gyro_enabled = en;
+                else if (strcmp(argv[2], "quat") == 0)
+                  c.quat_enabled = en;
+                else if (strcmp(argv[2], "eulr") == 0)
+                  c.eulr_enabled = en;
+                else if (strcmp(argv[2], "canfd") == 0)
+                {
+                  c.canfd_enabled = en;
+                  if (en) c.can_enabled = true;
+                }
+                else if (strcmp(argv[2], "can") == 0)
+                {
+                  c.can_enabled = en;
+                  if (en) c.canfd_enabled = false;
+                }
+                else if (strcmp(argv[2], "uart") == 0)
+                  c.uart_enabled = en;
+                else
+                  return false;
+                return true;
+              }))
       {
         LibXR::STDIO::Printf<"命令错误\r\n">();
         return -1;
       }
-
-      imu->config_.Set(imu->config_.data_);
-    }
-    else if (argc == 3 && strcmp(argv[1], "disable") == 0)
-    {
-      if (strcmp(argv[2], "accl") == 0)
-      {
-        imu->config_.data_.accl_enabled = false;
-      }
-      else if (strcmp(argv[2], "gyro") == 0)
-      {
-        imu->config_.data_.gyro_enabled = false;
-      }
-      else if (strcmp(argv[2], "quat") == 0)
-      {
-        imu->config_.data_.quat_enabled = false;
-      }
-      else if (strcmp(argv[2], "eulr") == 0)
-      {
-        imu->config_.data_.eulr_enabled = false;
-      }
-      else if (strcmp(argv[2], "canfd") == 0)
-      {
-        imu->config_.data_.canfd_enabled = false;
-      }
-      else if (strcmp(argv[2], "can") == 0)
-      {
-        imu->config_.data_.can_enabled = false;
-      }
-      else if (strcmp(argv[2], "uart") == 0)
-      {
-        imu->config_.data_.uart_enabled = false;
-      }
-      else
-      {
-        LibXR::STDIO::Printf<"命令错误\r\n">();
-        return -1;
-      }
-
-      imu->config_.Set(imu->config_.data_);
     }
     else if (argc == 3 && strcmp(argv[1], "set_can_id") == 0)
     {
@@ -299,11 +261,13 @@ class CanfdIMU
         return -1;
       }
 
-      imu->config_.data_.id = id;
-
+      imu->CommitConfig(
+          [&](Configuration& c)
+          {
+            c.id = static_cast<uint32_t>(id);
+            return true;
+          });
       LibXR::STDIO::Printf<"can_id:%d\r\n">(id);
-
-      imu->config_.Set(imu->config_.data_);
     }
     else
     {
@@ -422,19 +386,202 @@ class CanfdIMU
   LibXR::FDCAN* can_;
   LibXR::UART* uart_;
   LibXR::Database::Key<Configuration> config_;
+  std::atomic<uint32_t> runtime_cfg_{0U};
 
   LibXR::RamFS::File cmd_file_;
 
-  static constexpr uint32_t kUartWriteTimeoutMs = 5U;
+  static constexpr uint32_t DEFAULT_CAN_ID = 0x30U;
+  static constexpr uint32_t MIN_FB_CYCLE_MS = 1U;
+  static constexpr uint32_t MAX_FB_CYCLE_MS = 1000U;
+  static constexpr uint32_t UART_WRITE_TIMEOUT_MS = 5U;
+  static constexpr uint32_t CAN_WARN_INTERVAL_MS = 1000U;
+  static constexpr float PI_F = 3.14159265358979323846f;
+
+  static constexpr uint32_t CFG_ID_MASK = 0xFFU;
+  static constexpr uint32_t CFG_FB_SHIFT = 8U;
+  static constexpr uint32_t CFG_FB_MASK = 0xFFFFU;
+  static constexpr uint32_t CFG_CAN_BIT = 1U << 24U;
+  static constexpr uint32_t CFG_UART_BIT = 1U << 25U;
+  static constexpr uint32_t CFG_EULR_BIT = 1U << 26U;
+  static constexpr uint32_t CFG_QUAT_BIT = 1U << 27U;
+  static constexpr uint32_t CFG_ACCL_BIT = 1U << 28U;
+  static constexpr uint32_t CFG_GYRO_BIT = 1U << 29U;
+  static constexpr uint32_t CFG_CANFD_BIT = 1U << 30U;
+
   LibXR::Thread thread_uart_;
   LibXR::Thread thread_can_;
   LibXR::SyncTimed<&LibXR::UART::Write> sync_write_;
-  LibXR::Mutex data_mutex_;
+  LibXR::Mutex cfg_mutex_;
+  uint32_t can_tx_fail_count_ = 0U;
+  uint32_t last_can_warn_ms_ = 0U;
 
-  LibXR::Quaternion<float> quat_ = {1.0f, 0.0f, 0.0f, 0.0f};
-  LibXR::EulerAngle<float> eulr_ = {0.0f, 0.0f, 0.0f};
-  Eigen::Matrix<float, 3, 1> gyro_ = {0.0f, 0.0f, 0.0f};
-  Eigen::Matrix<float, 3, 1> accl_ = {0.0f, 0.0f, 0.0f};
+  struct Vector3Sample
+  {
+    float data[3];
+  };
+
+  struct QuaternionSample
+  {
+    float data[4];
+  };
+
+  /// 每个消费线程独占一份 SPSC 最新值邮箱，彻底解耦 UART 与 CAN 发送线程
+  /// One SPSC latest-value mailbox per consumer thread to decouple UART and CAN threads
+  struct ImuMailbox
+  {
+    LibXR::LatestSnapshot<Vector3Sample> accl{{0.0f, 0.0f, 0.0f}};
+    LibXR::LatestSnapshot<Vector3Sample> gyro{{0.0f, 0.0f, 0.0f}};
+    LibXR::LatestSnapshot<QuaternionSample> quat{{1.0f, 0.0f, 0.0f, 0.0f}};
+    LibXR::LatestSnapshot<Vector3Sample> eulr{{0.0f, 0.0f, 0.0f}};
+
+    void Load(Eigen::Matrix<float, 3, 1>& accl_out, Eigen::Matrix<float, 3, 1>& gyro_out,
+              LibXR::Quaternion<float>& quat_out, LibXR::EulerAngle<float>& eulr_out)
+    {
+      Vector3Sample v{};
+      QuaternionSample q{};
+      (void)accl.LoadLatest(v);
+      accl_out = {v.data[0], v.data[1], v.data[2]};
+      (void)gyro.LoadLatest(v);
+      gyro_out = {v.data[0], v.data[1], v.data[2]};
+      (void)quat.LoadLatest(q);
+      quat_out = LibXR::Quaternion<float>(q.data);
+      (void)eulr.LoadLatest(v);
+      eulr_out = LibXR::EulerAngle<float>(v.data);
+    }
+  };
+
+  ImuMailbox uart_mailbox_;
+  ImuMailbox can_mailbox_;
+
+  LibXR::Topic::Callback accl_callback_;
+  LibXR::Topic::Callback gyro_callback_;
+  LibXR::Topic::Callback quat_callback_;
+  LibXR::Topic::Callback eulr_callback_;
+
+  static constexpr void SanitizeConfig(Configuration& c)
+  {
+    if (c.fb_cycle < MIN_FB_CYCLE_MS)
+    {
+      c.fb_cycle = MIN_FB_CYCLE_MS;
+    }
+    else if (c.fb_cycle > MAX_FB_CYCLE_MS)
+    {
+      c.fb_cycle = MAX_FB_CYCLE_MS;
+    }
+    if (c.id > CFG_ID_MASK)
+    {
+      c.id = DEFAULT_CAN_ID;
+    }
+  }
+
+  static constexpr uint32_t PackConfig(const Configuration& c)
+  {
+    return (c.id & CFG_ID_MASK) | ((c.fb_cycle & CFG_FB_MASK) << CFG_FB_SHIFT) |
+           (c.can_enabled ? CFG_CAN_BIT : 0U) | (c.uart_enabled ? CFG_UART_BIT : 0U) |
+           (c.eulr_enabled ? CFG_EULR_BIT : 0U) | (c.quat_enabled ? CFG_QUAT_BIT : 0U) |
+           (c.accl_enabled ? CFG_ACCL_BIT : 0U) | (c.gyro_enabled ? CFG_GYRO_BIT : 0U) |
+           (c.canfd_enabled ? CFG_CANFD_BIT : 0U);
+  }
+
+  static constexpr Configuration UnpackConfig(uint32_t raw)
+  {
+    return Configuration{.id = raw & CFG_ID_MASK,
+                         .fb_cycle = (raw >> CFG_FB_SHIFT) & CFG_FB_MASK,
+                         .canfd_enabled = (raw & CFG_CANFD_BIT) != 0U,
+                         .can_enabled = (raw & CFG_CAN_BIT) != 0U,
+                         .uart_enabled = (raw & CFG_UART_BIT) != 0U,
+                         .eulr_enabled = (raw & CFG_EULR_BIT) != 0U,
+                         .quat_enabled = (raw & CFG_QUAT_BIT) != 0U,
+                         .accl_enabled = (raw & CFG_ACCL_BIT) != 0U,
+                         .gyro_enabled = (raw & CFG_GYRO_BIT) != 0U};
+  }
+
+  Configuration GetConfigSnapshot() const
+  {
+    return UnpackConfig(runtime_cfg_.load(std::memory_order_relaxed));
+  }
+
+  template <typename Fn>
+  bool CommitConfig(Fn&& fn)
+  {
+    LibXR::Mutex::LockGuard lock(cfg_mutex_);
+    Configuration cfg = UnpackConfig(runtime_cfg_.load(std::memory_order_relaxed));
+    if (!fn(cfg)) return false;
+    SanitizeConfig(cfg);
+    runtime_cfg_.store(PackConfig(cfg), std::memory_order_relaxed);
+    const auto ec = config_.Set(cfg);
+    if (ec != LibXR::ErrorCode::OK)
+    {
+      XR_LOG_WARN("CanfdIMU: config save failed (ec=%d).", static_cast<int>(ec));
+    }
+    return true;
+  }
+
+  void RegisterTopicCallbacks()
+  {
+    auto accl_topic =
+        LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(accl_topic_name_);
+    auto gyro_topic =
+        LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(gyro_topic_name_);
+    auto quat_topic =
+        LibXR::Topic::CreateTopic<LibXR::Quaternion<float>>(quat_topic_name_);
+    auto eulr_topic =
+        LibXR::Topic::CreateTopic<LibXR::EulerAngle<float>>(eulr_topic_name_);
+
+    accl_callback_ = LibXR::Topic::Callback::Create(OnAcclTopic, this);
+    gyro_callback_ = LibXR::Topic::Callback::Create(OnGyroTopic, this);
+    quat_callback_ = LibXR::Topic::Callback::Create(OnQuatTopic, this);
+    eulr_callback_ = LibXR::Topic::Callback::Create(OnEulrTopic, this);
+
+    accl_topic.RegisterCallback(accl_callback_);
+    gyro_topic.RegisterCallback(gyro_callback_);
+    quat_topic.RegisterCallback(quat_callback_);
+    eulr_topic.RegisterCallback(eulr_callback_);
+  }
+
+  static void OnAcclTopic(bool, CanfdIMU* self, const Eigen::Matrix<float, 3, 1>& data)
+  {
+    const Vector3Sample sample{{data.x(), data.y(), data.z()}};
+    self->uart_mailbox_.accl.Store(sample);
+    self->can_mailbox_.accl.Store(sample);
+  }
+
+  static void OnGyroTopic(bool, CanfdIMU* self, const Eigen::Matrix<float, 3, 1>& data)
+  {
+    const Vector3Sample sample{{data.x(), data.y(), data.z()}};
+    self->uart_mailbox_.gyro.Store(sample);
+    self->can_mailbox_.gyro.Store(sample);
+  }
+
+  static void OnQuatTopic(bool, CanfdIMU* self, const LibXR::Quaternion<float>& data)
+  {
+    const QuaternionSample sample{{data.w(), data.x(), data.y(), data.z()}};
+    self->uart_mailbox_.quat.Store(sample);
+    self->can_mailbox_.quat.Store(sample);
+  }
+
+  static void OnEulrTopic(bool, CanfdIMU* self, const LibXR::EulerAngle<float>& data)
+  {
+    const Vector3Sample sample{{data.Roll(), data.Pitch(), data.Yaw()}};
+    self->uart_mailbox_.eulr.Store(sample);
+    self->can_mailbox_.eulr.Store(sample);
+  }
+
+  template <typename Pack>
+  void SendCanPack(const Pack& pack)
+  {
+    const auto ec = can_->AddMessage(pack);
+    if (ec == LibXR::ErrorCode::OK) return;
+    ++can_tx_fail_count_;
+    const uint32_t now_ms = static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
+    if (last_can_warn_ms_ == 0U ||
+        ((now_ms | 1U) - last_can_warn_ms_) >= CAN_WARN_INTERVAL_MS)
+    {
+      last_can_warn_ms_ = now_ms | 1U;
+      XR_LOG_WARN("CanfdIMU: CAN AddMessage failed (ec=%d, count=%u).",
+                  static_cast<int>(ec), static_cast<unsigned>(can_tx_fail_count_));
+    }
+  }
 
   static void ThreadUart(CanfdIMU* self)
   {
@@ -442,25 +589,6 @@ class CanfdIMU
                             .parity = LibXR::UART::Parity::NO_PARITY,
                             .data_bits = 8,
                             .stop_bits = 1});
-
-    auto tp_accl =
-        LibXR::Topic::CreateTopic<decltype(self->accl_)>(self->accl_topic_name_);
-    auto tp_gyro =
-        LibXR::Topic::CreateTopic<decltype(self->gyro_)>(self->gyro_topic_name_);
-    auto tp_quat =
-        LibXR::Topic::CreateTopic<decltype(self->quat_)>(self->quat_topic_name_);
-    auto tp_eulr =
-        LibXR::Topic::CreateTopic<decltype(self->eulr_)>(self->eulr_topic_name_);
-
-    auto sub_accl = LibXR::Topic::ASyncSubscriber<Eigen::Matrix<float, 3, 1>>(tp_accl);
-    auto sub_gyro = LibXR::Topic::ASyncSubscriber<Eigen::Matrix<float, 3, 1>>(tp_gyro);
-    auto sub_quat = LibXR::Topic::ASyncSubscriber<LibXR::Quaternion<float>>(tp_quat);
-    auto sub_eulr = LibXR::Topic::ASyncSubscriber<LibXR::EulerAngle<float>>(tp_eulr);
-
-    sub_accl.StartWaiting();
-    sub_gyro.StartWaiting();
-    sub_quat.StartWaiting();
-    sub_eulr.StartWaiting();
 
     LibXR::Quaternion<float> quat = {1.0f, 0.0f, 0.0f, 0.0f};
     LibXR::EulerAngle<float> eulr = {0.0f, 0.0f, 0.0f};
@@ -473,48 +601,13 @@ class CanfdIMU
 
     while (true)
     {
-      bool updated = false;
-      if (sub_accl.Available())
+      const Configuration cfg = self->GetConfigSnapshot();
+      if (cfg.uart_enabled)
       {
-        accl = sub_accl.GetData();
-        sub_accl.StartWaiting();
-        updated = true;
-      }
+        self->uart_mailbox_.Load(accl, gyro, quat, eulr);
 
-      if (sub_gyro.Available())
-      {
-        gyro = sub_gyro.GetData();
-        sub_gyro.StartWaiting();
-        updated = true;
-      }
-
-      if (sub_quat.Available())
-      {
-        quat = sub_quat.GetData();
-        sub_quat.StartWaiting();
-        updated = true;
-      }
-
-      if (sub_eulr.Available())
-      {
-        eulr = sub_eulr.GetData();
-        sub_eulr.StartWaiting();
-        updated = true;
-      }
-
-      if (updated)
-      {
-        LibXR::Mutex::LockGuard lock(self->data_mutex_);
-        self->accl_ = accl;
-        self->gyro_ = gyro;
-        self->quat_ = quat;
-        self->eulr_ = eulr;
-      }
-
-      if (self->config_.data_.uart_enabled)
-      {
         send_buffer.prefix = 0xA5;
-        send_buffer.id = self->config_.data_.id;
+        send_buffer.id = static_cast<uint8_t>(cfg.id);
         send_buffer.time = LibXR::Timebase::GetMilliseconds();
         send_buffer.quat[0] = quat.w();
         send_buffer.quat[1] = quat.x();
@@ -539,7 +632,7 @@ class CanfdIMU
         }
       }
 
-      LibXR::Thread::SleepUntil(last_waskup_time, self->config_.data_.fb_cycle);
+      LibXR::Thread::SleepUntil(last_waskup_time, cfg.fb_cycle);
     }
   }
 
@@ -557,23 +650,19 @@ class CanfdIMU
 
     DataCanfd send_buffer = {};
 
+    LibXR::Quaternion<float> quat = {1.0f, 0.0f, 0.0f, 0.0f};
+    LibXR::EulerAngle<float> eulr = {0.0f, 0.0f, 0.0f};
+    Eigen::Matrix<float, 3, 1> gyro = {0.0f, 0.0f, 0.0f};
+    Eigen::Matrix<float, 3, 1> accl = {0.0f, 0.0f, 0.0f};
+
     while (true)
     {
-      if (self->config_.data_.canfd_enabled || self->config_.data_.can_enabled)
+      const Configuration cfg = self->GetConfigSnapshot();
+      if (cfg.canfd_enabled || cfg.can_enabled)
       {
-        LibXR::Quaternion<float> quat;
-        LibXR::EulerAngle<float> eulr;
-        Eigen::Matrix<float, 3, 1> gyro;
-        Eigen::Matrix<float, 3, 1> accl;
-        {
-          LibXR::Mutex::LockGuard lock(self->data_mutex_);
-          quat = self->quat_;
-          eulr = self->eulr_;
-          gyro = self->gyro_;
-          accl = self->accl_;
-        }
+        self->can_mailbox_.Load(accl, gyro, quat, eulr);
 
-        if (self->config_.data_.canfd_enabled)
+        if (cfg.canfd_enabled)
         {
           send_buffer.time = LibXR::Timebase::GetMilliseconds();
           send_buffer.quat[0] = quat.w();
@@ -586,68 +675,64 @@ class CanfdIMU
 
           memcpy(pack.data, &send_buffer, sizeof(send_buffer));
           pack.type = LibXR::CAN::Type::STANDARD;
-          pack.id = self->config_.data_.id;
+          pack.id = cfg.id;
           pack.len = sizeof(send_buffer);
 
-          self->can_->AddMessage(pack);
+          self->SendCanPack(pack);
         }
-        else if (self->config_.data_.can_enabled)
+        else if (cfg.can_enabled)
         {
           classic_pack.type = LibXR::CAN::Type::STANDARD;
 
           using Encoder21 = LibXR::FloatEncoder<21>;
 
-          if (self->config_.data_.gyro_enabled)
+          if (cfg.gyro_enabled)
           {
-            classic_pack.id =
-                self->config_.data_.id + static_cast<uint32_t>(CanPackID::GYRO);
-            Encoder21 encoder(-2000.0f * M_PI / 180.0f,
-                              2000.0f * M_PI / 180.0f);  // rad/s
+            classic_pack.id = cfg.id + static_cast<uint32_t>(CanPackID::GYRO);
+            Encoder21 encoder(-2000.0f * PI_F / 180.0f,
+                              2000.0f * PI_F / 180.0f);  // rad/s
             can_data3->data1 = encoder.Encode(gyro.x());
             can_data3->data2 = encoder.Encode(gyro.y());
             can_data3->data3 = encoder.Encode(gyro.z());
 
-            self->can_->AddMessage(classic_pack);
+            self->SendCanPack(classic_pack);
           }
 
-          if (self->config_.data_.accl_enabled)
+          if (cfg.accl_enabled)
           {
-            classic_pack.id =
-                self->config_.data_.id + static_cast<uint32_t>(CanPackID::ACCL);
+            classic_pack.id = cfg.id + static_cast<uint32_t>(CanPackID::ACCL);
             Encoder21 encoder(-24.0f, 24.0f);  // ±24g
             can_data3->data1 = encoder.Encode(accl.x());
             can_data3->data2 = encoder.Encode(accl.y());
             can_data3->data3 = encoder.Encode(accl.z());
 
-            self->can_->AddMessage(classic_pack);
+            self->SendCanPack(classic_pack);
           }
 
-          if (self->config_.data_.eulr_enabled)
+          if (cfg.eulr_enabled)
           {
-            classic_pack.id =
-                self->config_.data_.id + static_cast<uint32_t>(CanPackID::EULR);
-            Encoder21 encoder(-M_PI, M_PI);  // Euler angles in rad
+            classic_pack.id = cfg.id + static_cast<uint32_t>(CanPackID::EULR);
+            Encoder21 encoder(-PI_F, PI_F);  // Euler angles in rad
             can_data3->data1 = encoder.Encode(eulr.Pitch());
             can_data3->data2 = encoder.Encode(eulr.Roll());
             can_data3->data3 = encoder.Encode(eulr.Yaw());
-            self->can_->AddMessage(classic_pack);
+            self->SendCanPack(classic_pack);
           }
 
-          if (self->config_.data_.quat_enabled)
+          if (cfg.quat_enabled)
           {
-            classic_pack.id =
-                self->config_.data_.id + static_cast<uint32_t>(CanPackID::QUAT);
+            classic_pack.id = cfg.id + static_cast<uint32_t>(CanPackID::QUAT);
             constexpr float SCALE = static_cast<float>(INT16_MAX);  // int16_t scaling
             can_data4->data[0] = static_cast<int16_t>(quat.w() * SCALE);
             can_data4->data[1] = static_cast<int16_t>(quat.x() * SCALE);
             can_data4->data[2] = static_cast<int16_t>(quat.y() * SCALE);
             can_data4->data[3] = static_cast<int16_t>(quat.z() * SCALE);
-            self->can_->AddMessage(classic_pack);
+            self->SendCanPack(classic_pack);
           }
         }
       }
 
-      LibXR::Thread::SleepUntil(last_waskup_time, self->config_.data_.fb_cycle);
+      LibXR::Thread::SleepUntil(last_waskup_time, cfg.fb_cycle);
     }
   }
 };
