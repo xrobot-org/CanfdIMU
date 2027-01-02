@@ -8,6 +8,7 @@ depends: []
 // clang-format on
 
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -17,10 +18,14 @@ depends: []
 #include "crc.hpp"
 #include "database.hpp"
 #include "float_encoder.hpp"
+#include "logger.hpp"
+#include "make_sync.hpp"
 #include "message.hpp"
+#include "mutex.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
+#include "transform.hpp"
 #include "uart.hpp"
 
 /**
@@ -91,7 +96,9 @@ class CanfdIMU
                               .quat_enabled = false,
                               .accl_enabled = false,
                               .gyro_enabled = true}),
-        cmd_file_(LibXR::RamFS::CreateFile("set_imu", CommandFunc, this))
+        cmd_file_(LibXR::RamFS::CreateFile("set_imu", CommandFunc, this)),
+        sync_write_(LibXR::MakeSync(uart_->Write,
+                                    std::chrono::milliseconds{kUartWriteTimeoutMs}))
   {
     ramfs.Add(cmd_file_);
 
@@ -418,9 +425,11 @@ class CanfdIMU
 
   LibXR::RamFS::File cmd_file_;
 
+  static constexpr uint32_t kUartWriteTimeoutMs = 5U;
   LibXR::Thread thread_uart_;
   LibXR::Thread thread_can_;
-  LibXR::Semaphore uart_write_sem_;
+  LibXR::SyncTimed<&LibXR::UART::Write> sync_write_;
+  LibXR::Mutex data_mutex_;
 
   LibXR::Quaternion<float> quat_ = {1.0f, 0.0f, 0.0f, 0.0f};
   LibXR::EulerAngle<float> eulr_ = {0.0f, 0.0f, 0.0f};
@@ -453,35 +462,53 @@ class CanfdIMU
     sub_quat.StartWaiting();
     sub_eulr.StartWaiting();
 
+    LibXR::Quaternion<float> quat = {1.0f, 0.0f, 0.0f, 0.0f};
+    LibXR::EulerAngle<float> eulr = {0.0f, 0.0f, 0.0f};
+    Eigen::Matrix<float, 3, 1> gyro = {0.0f, 0.0f, 0.0f};
+    Eigen::Matrix<float, 3, 1> accl = {0.0f, 0.0f, 0.0f};
     Data send_buffer = {};
-    LibXR::WriteOperation write_op(self->uart_write_sem_);
+    bool uart_write_failed = false;
 
     auto last_waskup_time = LibXR::Timebase::GetMilliseconds();
 
     while (true)
     {
+      bool updated = false;
       if (sub_accl.Available())
       {
-        self->accl_ = sub_accl.GetData();
+        accl = sub_accl.GetData();
         sub_accl.StartWaiting();
+        updated = true;
       }
 
       if (sub_gyro.Available())
       {
-        self->gyro_ = sub_gyro.GetData();
+        gyro = sub_gyro.GetData();
         sub_gyro.StartWaiting();
+        updated = true;
       }
 
       if (sub_quat.Available())
       {
-        self->quat_ = sub_quat.GetData();
+        quat = sub_quat.GetData();
         sub_quat.StartWaiting();
+        updated = true;
       }
 
       if (sub_eulr.Available())
       {
-        self->eulr_ = sub_eulr.GetData();
+        eulr = sub_eulr.GetData();
         sub_eulr.StartWaiting();
+        updated = true;
+      }
+
+      if (updated)
+      {
+        LibXR::Mutex::LockGuard lock(self->data_mutex_);
+        self->accl_ = accl;
+        self->gyro_ = gyro;
+        self->quat_ = quat;
+        self->eulr_ = eulr;
       }
 
       if (self->config_.data_.uart_enabled)
@@ -489,18 +516,27 @@ class CanfdIMU
         send_buffer.prefix = 0xA5;
         send_buffer.id = self->config_.data_.id;
         send_buffer.time = LibXR::Timebase::GetMilliseconds();
-        send_buffer.quat[0] = self->quat_.w();
-        send_buffer.quat[1] = self->quat_.x();
-        send_buffer.quat[2] = self->quat_.y();
-        send_buffer.quat[3] = self->quat_.z();
-        memcpy(send_buffer.gyro, self->gyro_.data(), sizeof(send_buffer.gyro));
-        memcpy(send_buffer.accl, self->accl_.data(), sizeof(send_buffer.accl));
-        memcpy(send_buffer.eulr, self->eulr_.data_, sizeof(send_buffer.eulr));
+        send_buffer.quat[0] = quat.w();
+        send_buffer.quat[1] = quat.x();
+        send_buffer.quat[2] = quat.y();
+        send_buffer.quat[3] = quat.z();
+        memcpy(send_buffer.gyro, gyro.data(), sizeof(send_buffer.gyro));
+        memcpy(send_buffer.accl, accl.data(), sizeof(send_buffer.accl));
+        memcpy(send_buffer.eulr, eulr.data_, sizeof(send_buffer.eulr));
         send_buffer.crc8 =
             LibXR::CRC8::Calculate(reinterpret_cast<const uint8_t*>(&send_buffer),
                                    sizeof(Data) - sizeof(uint8_t));
 
-        self->uart_->Write(send_buffer, write_op);
+        if (self->sync_write_(LibXR::ConstRawData{&send_buffer, sizeof(send_buffer)}) ==
+            LibXR::ErrorCode::OK)
+        {
+          uart_write_failed = false;
+        }
+        else if (!uart_write_failed)
+        {
+          uart_write_failed = true;
+          XR_LOG_WARN("CanfdIMU: UART write failed.");
+        }
       }
 
       LibXR::Thread::SleepUntil(last_waskup_time, self->config_.data_.fb_cycle);
@@ -523,76 +559,91 @@ class CanfdIMU
 
     while (true)
     {
-      if (self->config_.data_.canfd_enabled)
+      if (self->config_.data_.canfd_enabled || self->config_.data_.can_enabled)
       {
-        send_buffer.time = LibXR::Timebase::GetMilliseconds();
-        send_buffer.quat[0] = self->quat_.w();
-        send_buffer.quat[1] = self->quat_.x();
-        send_buffer.quat[2] = self->quat_.y();
-        send_buffer.quat[3] = self->quat_.z();
-        memcpy(send_buffer.gyro, self->gyro_.data(), sizeof(send_buffer.gyro));
-        memcpy(send_buffer.accl, self->accl_.data(), sizeof(send_buffer.accl));
-        memcpy(send_buffer.eulr, self->eulr_.data_, sizeof(send_buffer.eulr));
-
-        memcpy(pack.data, &send_buffer, sizeof(send_buffer));
-        pack.type = LibXR::CAN::Type::STANDARD;
-        pack.id = self->config_.data_.id;
-        pack.len = sizeof(send_buffer);
-
-        self->can_->AddMessage(pack);
-      }
-      else if (self->config_.data_.can_enabled)
-      {
-        classic_pack.type = LibXR::CAN::Type::STANDARD;
-
-        using Encoder21 = LibXR::FloatEncoder<21>;
-
-        if (self->config_.data_.gyro_enabled)
+        LibXR::Quaternion<float> quat;
+        LibXR::EulerAngle<float> eulr;
+        Eigen::Matrix<float, 3, 1> gyro;
+        Eigen::Matrix<float, 3, 1> accl;
         {
-          classic_pack.id =
-              self->config_.data_.id + static_cast<uint32_t>(CanPackID::GYRO);
-          Encoder21 encoder(-2000.0f * M_PI / 180.0f,
-                            2000.0f * M_PI / 180.0f);  // rad/s
-          can_data3->data1 = encoder.Encode(self->gyro_.x());
-          can_data3->data2 = encoder.Encode(self->gyro_.y());
-          can_data3->data3 = encoder.Encode(self->gyro_.z());
-
-          self->can_->AddMessage(classic_pack);
+          LibXR::Mutex::LockGuard lock(self->data_mutex_);
+          quat = self->quat_;
+          eulr = self->eulr_;
+          gyro = self->gyro_;
+          accl = self->accl_;
         }
 
-        if (self->config_.data_.accl_enabled)
+        if (self->config_.data_.canfd_enabled)
         {
-          classic_pack.id =
-              self->config_.data_.id + static_cast<uint32_t>(CanPackID::ACCL);
-          Encoder21 encoder(-24.0f, 24.0f);  // ±24g
-          can_data3->data1 = encoder.Encode(self->accl_.x());
-          can_data3->data2 = encoder.Encode(self->accl_.y());
-          can_data3->data3 = encoder.Encode(self->accl_.z());
+          send_buffer.time = LibXR::Timebase::GetMilliseconds();
+          send_buffer.quat[0] = quat.w();
+          send_buffer.quat[1] = quat.x();
+          send_buffer.quat[2] = quat.y();
+          send_buffer.quat[3] = quat.z();
+          memcpy(send_buffer.gyro, gyro.data(), sizeof(send_buffer.gyro));
+          memcpy(send_buffer.accl, accl.data(), sizeof(send_buffer.accl));
+          memcpy(send_buffer.eulr, eulr.data_, sizeof(send_buffer.eulr));
 
-          self->can_->AddMessage(classic_pack);
+          memcpy(pack.data, &send_buffer, sizeof(send_buffer));
+          pack.type = LibXR::CAN::Type::STANDARD;
+          pack.id = self->config_.data_.id;
+          pack.len = sizeof(send_buffer);
+
+          self->can_->AddMessage(pack);
         }
-
-        if (self->config_.data_.eulr_enabled)
+        else if (self->config_.data_.can_enabled)
         {
-          classic_pack.id =
-              self->config_.data_.id + static_cast<uint32_t>(CanPackID::EULR);
-          Encoder21 encoder(-M_PI, M_PI);  // Euler angles in rad
-          can_data3->data1 = encoder.Encode(self->eulr_.Pitch());
-          can_data3->data2 = encoder.Encode(self->eulr_.Roll());
-          can_data3->data3 = encoder.Encode(self->eulr_.Yaw());
-          self->can_->AddMessage(classic_pack);
-        }
+          classic_pack.type = LibXR::CAN::Type::STANDARD;
 
-        if (self->config_.data_.quat_enabled)
-        {
-          classic_pack.id =
-              self->config_.data_.id + static_cast<uint32_t>(CanPackID::QUAT);
-          constexpr float SCALE = static_cast<float>(INT16_MAX);  // int16_t scaling
-          can_data4->data[0] = static_cast<int16_t>(self->quat_.w() * SCALE);
-          can_data4->data[1] = static_cast<int16_t>(self->quat_.x() * SCALE);
-          can_data4->data[2] = static_cast<int16_t>(self->quat_.y() * SCALE);
-          can_data4->data[3] = static_cast<int16_t>(self->quat_.z() * SCALE);
-          self->can_->AddMessage(classic_pack);
+          using Encoder21 = LibXR::FloatEncoder<21>;
+
+          if (self->config_.data_.gyro_enabled)
+          {
+            classic_pack.id =
+                self->config_.data_.id + static_cast<uint32_t>(CanPackID::GYRO);
+            Encoder21 encoder(-2000.0f * M_PI / 180.0f,
+                              2000.0f * M_PI / 180.0f);  // rad/s
+            can_data3->data1 = encoder.Encode(gyro.x());
+            can_data3->data2 = encoder.Encode(gyro.y());
+            can_data3->data3 = encoder.Encode(gyro.z());
+
+            self->can_->AddMessage(classic_pack);
+          }
+
+          if (self->config_.data_.accl_enabled)
+          {
+            classic_pack.id =
+                self->config_.data_.id + static_cast<uint32_t>(CanPackID::ACCL);
+            Encoder21 encoder(-24.0f, 24.0f);  // ±24g
+            can_data3->data1 = encoder.Encode(accl.x());
+            can_data3->data2 = encoder.Encode(accl.y());
+            can_data3->data3 = encoder.Encode(accl.z());
+
+            self->can_->AddMessage(classic_pack);
+          }
+
+          if (self->config_.data_.eulr_enabled)
+          {
+            classic_pack.id =
+                self->config_.data_.id + static_cast<uint32_t>(CanPackID::EULR);
+            Encoder21 encoder(-M_PI, M_PI);  // Euler angles in rad
+            can_data3->data1 = encoder.Encode(eulr.Pitch());
+            can_data3->data2 = encoder.Encode(eulr.Roll());
+            can_data3->data3 = encoder.Encode(eulr.Yaw());
+            self->can_->AddMessage(classic_pack);
+          }
+
+          if (self->config_.data_.quat_enabled)
+          {
+            classic_pack.id =
+                self->config_.data_.id + static_cast<uint32_t>(CanPackID::QUAT);
+            constexpr float SCALE = static_cast<float>(INT16_MAX);  // int16_t scaling
+            can_data4->data[0] = static_cast<int16_t>(quat.w() * SCALE);
+            can_data4->data[1] = static_cast<int16_t>(quat.x() * SCALE);
+            can_data4->data[2] = static_cast<int16_t>(quat.y() * SCALE);
+            can_data4->data[3] = static_cast<int16_t>(quat.z() * SCALE);
+            self->can_->AddMessage(classic_pack);
+          }
         }
       }
 
